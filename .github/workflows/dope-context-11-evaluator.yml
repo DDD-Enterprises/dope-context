@@ -1,0 +1,124 @@
+name: dope-context PR 11 evaluator smoke
+on:
+  push:
+    branches: [ci/verify-dope-context-11]
+permissions:
+  contents: read
+jobs:
+  evaluator:
+    name: Evaluator Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '60e1fb56c982d19543525798ef37238586cfca04'
+          persist-credentials: false
+      - name: Verify candidate binding
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 60e1fb56c982d19543525798ef37238586cfca04
+          test "$(git rev-parse 'HEAD^{tree}')" = 68a390207b4e4aff23086051011cb1cedad3c8e8
+          printf '%s  %s\n' 252e62cdfab54ac1818c50d5917b8f8ef2b77c245a2a272b40e0e2854f690534 evaluation/uv.lock | sha256sum -c
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.11'
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+      - name: Install locked public wheels
+        shell: bash
+        run: |
+          uv --no-config lock --check --offline --project evaluation
+          uv --no-config sync --frozen --no-install-project --no-build --no-python-downloads --project evaluation
+      - name: Run synthetic tools and evaluator unit tests with network disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/dope-context-11.XXXXXXXX")"
+          cat > "$scratch/dope-context-11-smoke.py" <<'FIXTURE'
+          import tempfile
+          from pathlib import Path
+          from evaluation.servers.grep_server import search_text
+          from evaluation.servers.read_server import read_file
+          from evaluation.servers.edit_server import edit
+          from evaluation.utils.format import calculate_total_tokens
+          
+          with tempfile.TemporaryDirectory() as d:
+              p = Path(d) / 'sample.txt'
+              p.write_text('alpha\nneedle synthetic\nomega\n', encoding='utf-8')
+              found = search_text('needle', d)
+              assert found['total_matches'] == 1, found
+              assert found['matches'][0]['line_number'] == 2, found
+              assert read_file(str(p))['content'] == 'alpha\nneedle synthetic\nomega\n'
+              assert edit(str(p), 'needle', 'changed') == f'Successfully modified file: {p}'
+              assert 'needle' in p.read_text(encoding='utf-8')  # edit is intentionally mock-only
+              assert calculate_total_tokens({'messages': []})['total_tokens'] == 0
+          print('synthetic direct-tool smoke PASS')
+          FIXTURE
+          cat > "$scratch/dope-context-11-locked-smoke.py" <<'FIXTURE'
+          """Run the pinned dope-context evaluator's local smoke from its repository root."""
+          
+          import importlib.metadata
+          from pathlib import Path
+          import runpy
+          import socket
+          import sys
+          from typing import TypedDict
+          import unittest
+          
+          
+          def deny_network(*args, **kwargs):
+              raise AssertionError("network use is forbidden during this smoke")
+          
+          
+          def main():
+              root = Path.cwd()
+              sys.path.insert(0, str(root))
+              socket.create_connection = deny_network
+              socket.getaddrinfo = deny_network
+              socket.socket.connect = deny_network
+              socket.socket.connect_ex = deny_network
+              socket.socket.sendto = deny_network
+          
+              import anyio
+              from langgraph.graph import END, START, StateGraph
+          
+              assert importlib.metadata.version("anyio") == "4.14.2"
+              assert importlib.metadata.version("langgraph") == "1.2.14"
+          
+              class Counter(TypedDict):
+                  count: int
+          
+              async def increment(state: Counter):
+                  return {"count": state["count"] + 1}
+          
+              async def exercise():
+                  workflow = StateGraph(Counter)
+                  workflow.add_node("increment", increment)
+                  workflow.add_edge(START, "increment")
+                  workflow.add_edge("increment", END)
+                  result = await workflow.compile().ainvoke({"count": 1})
+                  assert result["count"] == 2
+          
+              anyio.run(exercise)
+              print("Locked AnyIO and LangGraph synthetic graph passed")
+              runpy.run_path(str(Path(__file__).with_name("dope-context-11-smoke.py")), run_name="__main__")
+          
+              sys.path.insert(0, str(root / "evaluation"))
+              suite = unittest.defaultTestLoader.discover(str(root / "evaluation" / "tests"))
+              if suite.countTestCases() == 0:
+                  raise RuntimeError("no evaluator tests collected")
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              return 0 if result.wasSuccessful() else 1
+          
+          
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          FIXTURE
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- \
+            env -i HOME="$scratch" PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
+            "$PWD/evaluation/.venv/bin/python" "$scratch/dope-context-11-locked-smoke.py"
